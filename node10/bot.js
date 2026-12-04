@@ -6,7 +6,7 @@
 //
 // All the logic is in lib/bot-core.js and is shared with the modern edition (bot.mjs). This file only plugs in what
 // Node 10 lacks: https.request instead of fetch, lib/env.js instead of process.loadEnvFile. It uses the SAME .env,
-// config*.json, recipe*.txt, state*.json and logs/ as bot.mjs, from the repository root.
+// config*.json, recipe*.txt and logs/ as bot.mjs, from the repository root.
 const path = require('path');
 const { createBot } = require('../lib/bot-core');
 const { httpRequest } = require('../lib/transport');

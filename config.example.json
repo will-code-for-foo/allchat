@@ -5,14 +5,13 @@
   "delaySeconds": [150, 190],
   "likeComments": false,
   "skipIfLikedAtLeast": 0,
-  "publicReply": true,
-  "oneDmPerUser": true,
   "triggerRegex": "",
   "replies": [
     "@{username} wysłane, sprawdź DM 💌",
-    "@{username} przepis już leci, zajrzyj do wiadomości 🎃",
-    "@{username} wysłałem, sprawdź DM 🧡",
+    "@{username} przepis już leci, zajrzyj do wiadomości 🍋",
+    "@{username} wysłałam, sprawdź DM 🧡",
     "@{username} gotowe! Przepis czeka w DM 🍰"
   ],
+  "blockedReply": "@{username} Nie mogę wysłać Ci wiadomości. Jeśli masz w folderze \"Prośby\" mój wcześniejszy przepis, zaakceptuj go, a potem dodaj nowy komentarz z serduszkiem w głównym wątku, a ja spróbuję drugi raz wysłać Ci ten przepis ❤️",
   "recipeFile": "recipe.txt"
 }

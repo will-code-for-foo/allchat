@@ -26,7 +26,15 @@ drop(Array.prototype, ['flat', 'flatMap', 'at', 'findLast', 'findLastIndex', 'to
 drop(String.prototype, ['replaceAll', 'at', 'matchAll', 'isWellFormed', 'toWellFormed']);
 drop(Object, ['fromEntries', 'hasOwn', 'groupBy']);
 drop(Promise, ['allSettled', 'any', 'withResolvers']);
-drop(URLSearchParams.prototype, ['size']);
+// URLSearchParams#size is hidden from the bot only: new Node's own URL code reads it, and deleting it outright silently
+// strips every query string from the requests.
+const size = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
+if (size) {
+  Object.defineProperty(URLSearchParams.prototype, 'size', {
+    configurable: true,
+    get() { return String(new Error().stack.split('\n')[2]).includes('node:') ? size.get.call(this) : undefined; },
+  });
+}
 drop(process, ['loadEnvFile']);
 drop(require('util'), ['parseEnv', 'styleText']);
 
