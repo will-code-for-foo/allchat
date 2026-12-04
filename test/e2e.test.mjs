@@ -37,13 +37,21 @@ function startFakeGraph(behaviour = {}) {
   let countChecks = 0;
   let repliesPosted = 0; // Instagram counts replies in comments_count, so the bot's own replies raise it
   const reqTimes = [];   // arrival time of every request, to check pacing
+  const posted = {};     // comment id -> replies the bot posted, shown nested in later comment lists
+  let wantsReplies = false; // nested replies are only returned when the first page asks for them
+  const withReplies = (c) => {
+    const data = [...(behaviour.replies?.[c.id] ?? []), ...(posted[c.id] ?? [])];
+    const paging = behaviour.moreReplies?.[c.id]
+      ? { next: `http://127.0.0.1:${server.address().port}/v27.0/${c.id}/replies?after=1` } : undefined;
+    return wantsReplies && (data.length || paging) ? { ...c, replies: { data, paging } } : c;
+  };
   // Realistic big post: `bulk` comments, NEWEST FIRST like Instagram, 50 per page. After `newCommentAtCheck` count checks
   // one brand-new comment ('bnew') appears on top.
   const bulkList = () => {
     const list = Array.from({ length: behaviour.bulk }, (_, i) => (
       { id: `b${i}`, username: `user${i}`, text: '❤️', timestamp: ago((i + 1) * 60e3), like_count: 0 }));
     if (behaviour.newCommentAtCheck && countChecks >= behaviour.newCommentAtCheck) {
-      list.unshift({ id: 'bnew', username: 'newbie', text: '❤️', timestamp: new Date().toISOString(), like_count: 0 });
+      list.unshift({ id: 'bnew', username: 'newbie', text: '❤️', timestamp: new Date().toISOString(), like_count: behaviour.newCommentLikes ?? 0 });
     }
     return list;
   };
@@ -92,22 +100,24 @@ function startFakeGraph(behaviour = {}) {
       const total = behaviour.bulk ? bulkList().length : comments.length;
       return reply(200, { id: 'POST1', comments_count: total + repliesPosted + bump });
     }
+    if (url.searchParams.has('fields') && p === 'POST1/comments') wantsReplies = url.searchParams.get('fields').includes('replies{username}');
+    if (req.method === 'GET' && p.endsWith('/replies')) return reply(200, { data: behaviour.moreReplies?.[p.split('/')[0]] ?? [] });
     if (req.method === 'GET' && p === 'POST1/comments' && behaviour.bulk) {
       gets.push('page');
       const list = bulkList();
       const offset = Number(url.searchParams.get('after') ?? 0);
       const next = offset + 50 < list.length
         ? { next: `http://127.0.0.1:${server.address().port}/v27.0/POST1/comments?after=${offset + 50}` } : undefined;
-      return reply(200, { data: list.slice(offset, offset + 50), paging: next });
+      return reply(200, { data: list.slice(offset, offset + 50).map(withReplies), paging: next });
     }
     if (req.method === 'GET' && p === 'POST1/comments') {
       // two pages, to exercise paging.next
       gets.push('page');
       const second = url.searchParams.get('after') === '1';
       return reply(200, second
-        ? { data: comments.slice(2) }
+        ? { data: comments.slice(2).map(withReplies) }
         // the next-page URL carries an access_token on purpose: it must never reach the logs
-        : { data: comments.slice(0, 2), paging: { next: `http://127.0.0.1:${server.address().port}/v27.0/POST1/comments?after=1&access_token=SECRETXYZ` } });
+        : { data: comments.slice(0, 2).map(withReplies), paging: { next: `http://127.0.0.1:${server.address().port}/v27.0/POST1/comments?after=1&access_token=SECRETXYZ` } });
     }
     if (behaviour.dropFirstDm && p === 'IG1/messages' && !dropped) { dropped = true; req.socket.destroy(); return; } // connection dies mid-request
     calls.push({ method: req.method, path: p, body, t: Date.now() });
@@ -118,12 +128,18 @@ function startFakeGraph(behaviour = {}) {
       setTimeout(() => req.socket.destroy(), 20);
       return;
     }
-    if (behaviour.hangReply && p.endsWith('/replies')) return; // never answers: the request stays in flight
+    if (p === 'IG1/messages' && behaviour.refuseDmFor?.includes(body.recipient.comment_id)) {
+      return reply(400, { error: { message: '(#100) The comment is invalid for a private reply', code: 100, error_subcode: 2534025 } });
+    }
     const err = behaviour[p];
     if (err) return reply(400, { error: err });
     if (p === 'IG1/messages') return reply(200, { recipient_id: 'x', message_id: 'm' });
     if (p === 'IG1/likes') return reply(200, { success: true });
-    if (p.endsWith('/replies')) { repliesPosted++; return reply(200, { id: 'r' }); }
+    if (p.endsWith('/replies')) {
+      repliesPosted++;
+      (posted[p.split('/')[0]] ??= []).push({ username: 'me_baker' });
+      return reply(200, { id: 'r' });
+    }
     return reply(404, { error: { message: `unexpected ${req.method} ${p}`, code: 1 } });
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, calls, gets, reqTimes, port: server.address().port })));
@@ -133,7 +149,7 @@ function startFakeGraph(behaviour = {}) {
 function botEnv(port, dir, envOverride = {}) {
   const env = {
     PATH: process.env.PATH, GRAPH_BASE: `http://127.0.0.1:${port}`, PAGE_TOKEN: 'tok', IG_USER_ID: 'IG1',
-    BOT_CONFIG: path.join(dir, 'config.json'), STATE_FILE: path.join(dir, 'state.json'),
+    BOT_CONFIG: path.join(dir, 'config.json'),
     ENV_FILE: path.join(dir, 'no-such.env'), // never read the developer's real .env in tests
     LOG_DIR: path.join(dir, 'logs'),         // ...nor write into the real logs/ folder
     ...envOverride,
@@ -158,7 +174,7 @@ async function setupDir(recipe = 'Przepis: 500 g dyni, 3 jajka, 150 g mąki. Pie
   return dir;
 }
 
-test('replies, DMs and likes the right comments, once', async () => {
+test('replies, DMs and likes the right comments, once, keeping no state on disk', async () => {
   const { server, calls, port } = await startFakeGraph();
   const dir = await setupDir();
   try {
@@ -166,22 +182,18 @@ test('replies, DMs and likes the right comments, once', async () => {
     assert.equal(run1.code, 0, run1.out);
 
     const dms = calls.filter((c) => c.path === 'IG1/messages');
-    assert.deepEqual(dms.map((c) => c.body.recipient.comment_id), ['c1', 'c3'], 'DM only to alice (once) and bob');
+    assert.deepEqual(dms.map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4'], 'every unanswered comment gets a DM, also a second one from the same person');
     assert.match(dms[0].body.message.text, /500 g dyni/);
 
     const replies = calls.filter((c) => c.path.endsWith('/replies'));
-    assert.deepEqual(replies.map((c) => c.path), ['c1/replies', 'c3/replies']);
+    assert.deepEqual(replies.map((c) => c.path), ['c1/replies', 'c3/replies', 'c4/replies']);
     assert.equal(replies[0].body.message, '@alice wysłane, sprawdź DM');
 
     const likes = calls.filter((c) => c.path === 'IG1/likes');
-    assert.deepEqual(likes.map((c) => c.body.comment_id).sort(), ['c1', 'c3', 'c4', 'c5'], 'likes all but own comment');
+    assert.deepEqual(likes.map((c) => c.body.comment_id).sort(), ['c1', 'c3', 'c4'], 'likes only what got a DM');
+    assert.ok(!(await readdir(dir)).some((f) => f.startsWith('state')), 'no state file');
 
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.match(state.comments.c4.dm, /skipped/);
-    assert.match(state.comments.c5.dm, /skipped/);
-    assert.equal(state.comments.c2, undefined, 'own comment untouched');
-
-    // second pass must not send anything again
+    // a restart must not send anything again: Instagram shows our replies
     const before = calls.length;
     const run2 = await runBot({ port, dir });
     assert.equal(run2.code, 0, run2.out);
@@ -206,8 +218,8 @@ test('a dropped connection does not crash the bot: it waits, retries and loses n
     assert.match(out, /brak połączenia z Instagramem/);
     assert.match(out, /połączenie wróciło/);
     // the dropped DM was retried: both people got exactly one DM and one public reply
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
-    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => c.path), ['c1/replies', 'c3/replies']);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
+    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => c.path), ['c1/replies', 'c3/replies', 'c4/replies']);
   } finally { child.kill('SIGTERM'); server.close(); }
 });
 
@@ -217,11 +229,9 @@ test('a 200 whose body is cut off is still a success: the DM is never sent twice
   try {
     const run = await runBot({ port, dir });
     assert.equal(run.code, 0, run.out);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3'],
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4'],
       'exactly one DM each: Instagram said 200, so a lost body must not look like a network error and trigger a resend');
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.equal(state.comments.c1.dm, 'ok');
-    assert.equal(state.comments.c3.dm, 'ok');
+    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => c.path), ['c1/replies', 'c3/replies', 'c4/replies']);
     assert.doesNotMatch(run.out, /brak połączenia/);
   } finally { server.close(); }
 });
@@ -281,7 +291,7 @@ test('own call budget: never more than maxCallsPerHour calls in the window, wait
     assert.equal(run.code, 0, run.out);
     assert.match(run.out, /własny limit 5 zapytań do API na godzinę - czekam/);
     // the work still gets done...
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
     // ...but no 900 ms stretch contains more than 5 requests
     for (const t of reqTimes) {
       const inside = reqTimes.filter((u) => u >= t && u < t + 900).length;
@@ -290,27 +300,16 @@ test('own call budget: never more than maxCallsPerHour calls in the window, wait
   } finally { server.close(); }
 });
 
-test('a real "#4 request limit" is remembered: the learned cap is saved and obeyed after a restart', async () => {
-  const { server, calls, port } = await startFakeGraph({
+test('a real "#4 request limit" is learned: the bot says what it will stay under', async () => {
+  const { server, port } = await startFakeGraph({
     'IG1/messages': { code: 4, message: '(#4) Application request limit reached' },
   });
   const dir = await setupDir();
-  await writeConfig(dir, { delaySeconds: [0, 0], callWindowSeconds: 3600 });
+  await writeConfig(dir, { delaySeconds: [0, 0] });
   try {
     const hit = await runBot({ port, dir });
     assert.notEqual(hit.code, 0);
-    assert.match(hit.out, /zapamiętuję: limit zapytań aplikacji/);
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.ok(state.learnedCap >= 10, `learnedCap = ${state.learnedCap}`);
-    assert.ok(Array.isArray(state.calls) && state.calls.length > 0, 'recent calls are saved, so a restart remembers them');
-
-    // restart with a tiny cap and calls "just made": the bot must wait before its first request, not rush in
-    await writeFile(path.join(dir, 'state.json'), JSON.stringify({ comments: {}, sentTo: {}, learnedCap: 3, calls: [Date.now(), Date.now(), Date.now()] }));
-    await writeConfig(dir, { delaySeconds: [0, 0], callWindowSeconds: 1 });
-    const before = calls.length;
-    const waited = await runBot({ port, dir, envOverride: {} });
-    assert.match(waited.out, /własny limit 3 zapytań do API na godzinę - czekam/);
-    assert.ok(calls.length >= before);
+    assert.match(hit.out, /zapamiętuję: limit zapytań aplikacji .*do wyłączenia bota trzymam się 10/);
   } finally { server.close(); }
 });
 
@@ -322,7 +321,7 @@ test('Meta reports a high usage of the hourly budget -> the bot slows down and s
     const run = await runBot({ port, dir });
     assert.equal(run.code, 0, run.out);
     assert.match(run.out, /zużycie limitu API: 95% - zwalniam/);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
   } finally { server.close(); }
 });
 
@@ -338,7 +337,7 @@ test('usage is read from both Meta headers and the higher one wins', async () =>
     // the slowdown message shows the raw numbers and which call carried them, to tell which metric is the high one
     assert.match(run.out, /szczegóły: x-app-usage \{"call_count":95,"total_cputime":1,"total_time":1\} \(z: POST IG1\/messages\)/);
     assert.match(run.out, /✓ dm -> @alice  \[API: \d+\/h · Meta: app 95%, odczyty 1%\]/, 'every send line carries the usage');
-    assert.equal(calls.filter((c) => c.path === 'IG1/messages').length, 2);
+    assert.equal(calls.filter((c) => c.path === 'IG1/messages').length, 3);
   } finally { server.close(); }
 });
 
@@ -404,22 +403,46 @@ test('the brake waits before the next DM, never between a DM and its reply; unkn
   } finally { server.close(); }
 });
 
-test('a DM is saved the moment it is sent: killing the bot while the reply is still in flight loses nothing', async () => {
-  const { server, calls, port } = await startFakeGraph({ hangReply: true });
+test('a comment with a reply from our account is left alone (by hand or another device); other replies do not count', async () => {
+  const { server, calls, port } = await startFakeGraph({ replies: { c1: [{ username: 'me_baker' }], c3: [{ username: 'someone' }] } });
   const dir = await setupDir();
-  await writeConfig(dir, { delaySeconds: [0, 0] });
-  const child = spawn(NODE_BIN, [...NODE_ARGS, BOT], { env: botEnv(port, dir) });
+  await writeConfig(dir, {});
   try {
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline && !calls.some((c) => c.path === 'c1/replies')) await sleep(50);
-    assert.ok(calls.some((c) => c.path === 'c1/replies'), 'the reply request is in flight');
-    const closed = new Promise((r) => child.on('close', r));
-    child.kill('SIGKILL'); // no chance to run any cleanup code
-    await closed;
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.equal(state.comments.c1.dm, 'ok', 'the DM that went out is on disk');
-    assert.ok(state.sentTo.alice, 'and the person is remembered, so a restart will not send her a second one');
-  } finally { child.kill('SIGKILL'); server.close(); }
+    const run = await runBot({ port, dir });
+    assert.equal(run.code, 0, run.out);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c3', 'c4']);
+  } finally { server.close(); }
+});
+
+test('our reply further down a long reply list still counts; a reply without an author means: do not send', async () => {
+  const { server, calls, port } = await startFakeGraph({
+    replies: { c1: [{ username: 'someone' }], c3: [{}] },
+    moreReplies: { c1: [{ username: 'me_baker' }] },
+  });
+  const dir = await setupDir();
+  await writeConfig(dir, {});
+  try {
+    const run = await runBot({ port, dir });
+    assert.equal(run.code, 0, run.out);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c4']);
+    assert.match(run.out, /Instagram nie podał autora odpowiedzi: 1/);
+  } finally { server.close(); }
+});
+
+test('"publicReply": false is refused (the reply is the only marker); a leftover "oneDmPerUser": true only warns', async () => {
+  const { server, calls, port } = await startFakeGraph();
+  const dir = await setupDir();
+  try {
+    await writeConfig(dir, { publicReply: false });
+    const refused = await runBot({ port, dir });
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.out, /"publicReply": false nie działa/);
+    assert.equal(calls.length, 0, 'sent nothing');
+    await writeConfig(dir, { oneDmPerUser: true });
+    const warned = await runBot({ port, dir });
+    assert.equal(warned.code, 0, warned.out);
+    assert.match(warned.out, /"oneDmPerUser" nie jest już obsługiwane/);
+  } finally { server.close(); }
 });
 
 test('without --debug the log stays readable but still shows usage and skip reasons', async () => {
@@ -432,7 +455,6 @@ test('without --debug the log stays readable but still shows usage and skip reas
     assert.doesNotMatch(run.out, /→ GET|← 200|strona 1:/, 'debug lines are off by default');
     assert.match(run.out, /komentarzy: 5 \(2 str\.\), do obsłużenia: 4/);
     assert.match(run.out, /- pomijam dm -> @carol: komentarz starszy niż 7 dni/);
-    assert.match(run.out, /- pomijam dm -> @alice: ta osoba już dostała przepis/);
   } finally { server.close(); }
 });
 
@@ -502,16 +524,20 @@ test('a real run spaces comments out by delaySeconds; a dry run does not wait', 
   try {
     const real = await runBot({ port, dir });
     assert.equal(real.code, 0, real.out);
-    const dms = calls.filter((c) => c.path === 'IG1/messages'); // c1 and c3 get a DM
-    assert.equal(dms.length, 2);
+    const dms = calls.filter((c) => c.path === 'IG1/messages'); // c1, c3 and c4 get a DM
+    assert.equal(dms.length, 3);
     assert.ok(dms[1].t - dms[0].t >= 900, `DMs were only ${dms[1].t - dms[0].t} ms apart, expected a ~1 s pause`);
 
-    const dir2 = await setupDir();
-    await writeConfig(dir2, { delaySeconds: [30, 30] }); // would take a minute if the dry run waited
-    const t0 = Date.now();
-    const dry = await runBot({ port, dir: dir2, extraArgs: ['--dry-run'] });
-    assert.equal(dry.code, 0, dry.out);
-    assert.ok(Date.now() - t0 < 10_000, 'dry run must not sleep between comments');
+    const fresh = await startFakeGraph(); // nothing answered yet
+    try {
+      const dir2 = await setupDir();
+      await writeConfig(dir2, { delaySeconds: [30, 30] }); // would take a minute if the dry run waited
+      const t0 = Date.now();
+      const dry = await runBot({ port: fresh.port, dir: dir2, extraArgs: ['--dry-run'] });
+      assert.equal(dry.code, 0, dry.out);
+      assert.match(dry.out, /\[dry-run\] dm -> @bob/);
+      assert.ok(Date.now() - t0 < 10_000, 'dry run must not sleep between comments');
+    } finally { fresh.server.close(); }
   } finally { server.close(); }
 });
 
@@ -600,7 +626,7 @@ test('a failing like never blocks the DM', async () => {
   try {
     const run = await runBot({ port, dir });
     assert.equal(run.code, 0, run.out);
-    assert.equal(calls.filter((c) => c.path === 'IG1/messages').length, 2);
+    assert.equal(calls.filter((c) => c.path === 'IG1/messages').length, 3);
     assert.equal(calls.filter((c) => c.path === 'IG1/likes').length, 1, 'likes switched off after the permission error');
   } finally { server.close(); }
 });
@@ -615,8 +641,8 @@ test('Instagram Login: only IG_TOKEN needed, id comes from /me, no likes even if
   try {
     const run = await runBot({ port, dir, envOverride: { IG_TOKEN: 'tok', PAGE_TOKEN: null, IG_USER_ID: null } });
     assert.equal(run.code, 0, run.out);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
-    assert.equal(calls.filter((c) => c.path.endsWith('/replies')).length, 2);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
+    assert.equal(calls.filter((c) => c.path.endsWith('/replies')).length, 3);
     assert.equal(calls.filter((c) => c.path.endsWith('/likes')).length, 0, 'Instagram Login has no like endpoint');
     assert.match(run.out, /lajkowanie komentarzy wyłączone/);
   } finally { server.close(); }
@@ -628,8 +654,8 @@ test('Unified Login: META_TOKEN alone, Instagram account found via assigned_inst
   try {
     const run = await runBot({ port, dir, envOverride: { META_TOKEN: 'tok', PAGE_TOKEN: null, IG_USER_ID: null } });
     assert.equal(run.code, 0, run.out);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
-    assert.equal(calls.filter((c) => c.path.endsWith('/replies')).length, 2);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
+    assert.equal(calls.filter((c) => c.path.endsWith('/replies')).length, 3);
   } finally { server.close(); }
 });
 
@@ -644,7 +670,7 @@ test('Unified Login: several accounts on the token -> asks for IG_USER_ID instea
   } finally { server.close(); }
 });
 
-test('DM access disabled in Instagram -> stops with the exact fix, sends nothing else, saves nothing', async () => {
+test('DM access disabled in Instagram -> stops with the exact fix, sends nothing else', async () => {
   const { server, calls, port } = await startFakeGraph({
     'IG1/messages': { code: 200, message: '(#200) The account owner has disabled access to Instagram Direct Messaging Outside of Instagram App.' },
   });
@@ -654,9 +680,6 @@ test('DM access disabled in Instagram -> stops with the exact fix, sends nothing
     assert.notEqual(run.code, 0);
     assert.match(run.out, /Połączone narzędzia/);
     assert.equal(calls.filter((c) => c.path.endsWith('/replies')).length, 0, 'no public "check DM" reply when the DM failed');
-    // c5 is older than 7 days (DM skipped, only liked) and is processed first; c1 hit the error and must stay unhandled
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.equal(state.comments.c1, undefined, 'failed comment is not marked handled, so a rerun retries it');
   } finally { server.close(); }
 });
 
@@ -669,7 +692,7 @@ test('--account=second uses META_TOKEN_SECOND / IG_USER_ID_SECOND, never the def
       envOverride: { META_TOKEN: 'WRONG', IG_USER_ID: 'WRONG', META_TOKEN_SECOND: 'tok', IG_USER_ID_SECOND: 'IG1', PAGE_TOKEN: null },
     });
     assert.equal(run.code, 0, run.out);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
     const noAccount = await runBot({
       port, dir: await setupDir(), envOverride: { META_TOKEN_SECOND: 'tok', PAGE_TOKEN: null, IG_USER_ID: null },
     });
@@ -692,27 +715,24 @@ test('skipIfLikedAtLeast: comments the owner already liked (answered by hand) ge
   try {
     const run = await runBot({ port, dir });
     assert.equal(run.code, 0, run.out);
-    // c3 (bob) has 2 likes -> skipped; alice gets exactly one DM
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1']);
-    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => c.path), ['c1/replies']);
+    // c3 (bob) has 2 likes -> skipped
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c4']);
+    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => c.path), ['c1/replies', 'c4/replies']);
     assert.match(run.out, /pominięte jako polubione: 1/);
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.equal(state.comments.c3, undefined, 'skipped comment is not recorded as handled');
-    assert.ok(state.baseline, 'first run records when the bot took over');
   } finally { server.close(); }
 });
 
-test('skipIfLikedAtLeast: comments newer than the bot start are never skipped for likes', async () => {
-  const { server, calls, port } = await startFakeGraph();
+test('skipIfLikedAtLeast: a comment written after this run started is never skipped for likes', async () => {
+  const { server, calls, port } = await startFakeGraph({ bulk: 3, newCommentAtCheck: 3, newCommentLikes: 5 });
   const dir = await setupDir();
-  await writeConfig(dir, { skipIfLikedAtLeast: 1 });
-  // the bot "took over" 2h ago: c1 (3h ago) is older, c3 (1h ago, 2 likes from strangers) is newer
-  await writeFile(path.join(dir, 'state.json'), JSON.stringify({ comments: {}, sentTo: {}, baseline: ago(2 * H) }));
+  await writeConfig(dir, { skipIfLikedAtLeast: 1, pollSeconds: 0.2 });
+  const child = spawn(NODE_BIN, [...NODE_ARGS, BOT], { env: botEnv(port, dir) });
+  let out = ''; child.stdout.on('data', (d) => (out += d)); child.stderr.on('data', (d) => (out += d));
   try {
-    const run = await runBot({ port, dir });
-    assert.equal(run.code, 0, run.out);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3']);
-  } finally { server.close(); }
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !calls.some((c) => c.path === 'bnew/replies')) await sleep(50);
+    assert.ok(calls.some((c) => c.path === 'bnew/replies'), out);
+  } finally { child.kill('SIGTERM'); server.close(); }
 });
 
 test('startFromUsername: only that person\'s comment and everything after it is handled', async () => {
@@ -725,10 +745,6 @@ test('startFromUsername: only that person\'s comment and everything after it is 
     // c1 (alice) and c5 (carol) are older than bob's c3 -> untouched. c3 and c4 are handled.
     assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c3', 'c4']);
     assert.match(run.out, /sprzed startu pominięte: 2/);
-    const state = JSON.parse(await readFile(path.join(dir, 'state.json'), 'utf8'));
-    assert.equal(state.start.username, 'bob');
-    assert.equal(state.comments.c1, undefined);
-    assert.equal(state.comments.c5, undefined);
   } finally { server.close(); }
 });
 
@@ -744,15 +760,16 @@ test('startFromUsername: unknown username -> stops and sends nothing', async () 
   } finally { server.close(); }
 });
 
-test('startFromUsername: the start point is remembered even if that comment disappears', async () => {
+test('startFromUsername: a restart with the same value sends nothing already answered', async () => {
   const { server, calls, port } = await startFakeGraph();
   const dir = await setupDir();
-  await writeConfig(dir, { startFromUsername: 'ghost' }); // ghost has no comment in the fake any more
-  await writeFile(path.join(dir, 'state.json'), JSON.stringify({ comments: {}, sentTo: {}, start: { username: 'ghost', timestamp: ago(0.75 * H) } }));
+  await writeConfig(dir, { startFromUsername: 'bob' });
   try {
+    await runBot({ port, dir });
+    const before = calls.length;
     const run = await runBot({ port, dir });
     assert.equal(run.code, 0, run.out);
-    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c4']);
+    assert.equal(calls.length, before);
   } finally { server.close(); }
 });
 
@@ -776,5 +793,36 @@ test('refuses to run with a recipe over 1000 bytes or the placeholder', async ()
     assert.match(long.out, /1200 bajtów/);
     const placeholder = await runBot({ port, dir: await setupDir('TU WKLEJ PRZEPIS') });
     assert.notEqual(placeholder.code, 0);
+  } finally { server.close(); }
+});
+
+test('a refused DM is not retried: blockedReply is posted instead, and the same person\'s next comment gets the recipe', async () => {
+  const { server, calls, port } = await startFakeGraph({ refuseDmFor: ['c1'] });
+  const dir = await setupDir();
+  await writeConfig(dir, { blockedReply: '@{username} zaakceptuj pierwszy przepis' });
+  try {
+    const run = await runBot({ port, dir });
+    assert.equal(run.code, 0, run.out);
+    assert.deepEqual(calls.filter((c) => c.path === 'IG1/messages').map((c) => c.body.recipient.comment_id), ['c1', 'c3', 'c4']);
+    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => [c.path, c.body.message]), [
+      ['c1/replies', '@alice zaakceptuj pierwszy przepis'],
+      ['c3/replies', '@bob wysłane, sprawdź DM'],
+      ['c4/replies', '@alice wysłane, sprawdź DM'],
+    ]);
+    assert.match(run.out, /└─ @alice: dm odmowa · reply ok/);
+    const before = calls.length;
+    await runBot({ port, dir });
+    assert.equal(calls.length, before, 'after a restart neither the DM nor the instruction is repeated');
+  } finally { server.close(); }
+});
+
+test('a refused DM without blockedReply gets no public reply', async () => {
+  const { server, calls, port } = await startFakeGraph({ refuseDmFor: ['c1'] });
+  const dir = await setupDir();
+  await writeConfig(dir, {});
+  try {
+    const run = await runBot({ port, dir });
+    assert.equal(run.code, 0, run.out);
+    assert.deepEqual(calls.filter((c) => c.path.endsWith('/replies')).map((c) => c.path), ['c3/replies', 'c4/replies']);
   } finally { server.close(); }
 });
